@@ -543,6 +543,26 @@ class AsProviderNuphy extends AsProvider
     }
 }
 
+//DrunkDeer boards that report in 0,01mm steps.. keyed by the identity bytes with the firmware ver that does ts
+//other models and older firmware use 0,1mm steps
+const drunkdeer_high_precision_since = {
+    0x0B0101: 35, // A75
+    0x0B0401: 35, // A75
+    0x0B0402: 25, // A75 ISO
+    0x0B0403: 17, // A75 Pro
+    0x0B0405: 13, // G75
+    0x0B0407: 6,  // G75 JP
+    0x0B0201: 19, // G65
+    0x0F0101: 19, // G65
+    0x0B0203: 0,  // G65 (newer revisions)
+    0x0B1001: 0,
+    0x0B1201: 0,
+    0x0B0301: 21, // G60
+    0x0B0303: 0,  // G60 (newer revisions)
+    0x0B1301: 0,
+    0x0B1501: 0,
+};
+
 class AsProviderDrunkdeer extends AsProvider
 {
     static populateFilters(filters)
@@ -553,53 +573,97 @@ class AsProviderDrunkdeer extends AsProvider
     startListening(handler)
     {
         const _this = this;
-        this.interval = setInterval(function()
-        {
-            const buf = new Uint8Array(63);
-            buf.set([
-                      0xb6, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-            ]);
-            _this.dev.sendReport(0x04, buf);
-        });
+        this.active_keys = [];
+        this.full_travel = 40; // 4mm in 0,1mm steps
+
         this.dev.oninputreport = function(event)
         {
-            const n = event.data.getUint8(3);
-            if (n == 0)
+            const type = event.data.getUint8(0);
+
+            if (type == 0xA0 && event.data.getUint8(1) == 0x02 && event.data.getUint8(2) == 0x00)
             {
-                this.active_keys = [];
+                _this._handleIdentity(event.data);
+                _this._startPolling();
             }
-            for (let i = 4; i != event.data.byteLength; ++i)
+            else if (type == 0xB7)
             {
-                const value = event.data.getUint8(i);
-                if (value != 0)
-                {
-                    this.active_keys.push({
-                        scancode: analogsense.drunkdeerIndexToHidScancode((n * (64 - 5)) + (i - 4)),
-                        value: value / 40
-                    });
-                }
-            }
-            if (n == 2)
-            {
-                handler(this.active_keys);
+                _this._handleTravel(event.data, handler);
             }
         };
+
+        //check version because travel packets look the same, this makes older versions of analogsense just report 600% actuation for example
+        const buf = new Uint8Array(63);
+        buf.set([0xa0, 0x02]);
+        this.dev.sendReport(0x04, buf);
+        this.identity_timeout = setTimeout(() => this._startPolling(), 500);
+    }
+
+    _handleIdentity(data)
+    {
+        const model = (data.getUint8(4) << 16) | (data.getUint8(5) << 8) | data.getUint8(6);
+        const version = data.getUint16(7, true);
+
+        if (version >= drunkdeer_high_precision_since[model])
+        {
+            this.full_travel = 200; // 2mm in 0,01mm steps.. a byte cant hold the entire travel, so they treat 2mm as fully pressed (?)
+        }
+    }
+
+    _handleTravel(data, handler)
+    {
+        const n = data.getUint8(3);
+
+        if (n == 0)
+        {
+            this.active_keys = [];
+        }
+
+        for (let i = 4; i != data.byteLength; ++i)
+        {
+            const value = data.getUint8(i);
+
+            if (value != 0)
+            {
+                this.active_keys.push({
+                    scancode: analogsense.drunkdeerIndexToHidScancode((n * (64 - 5)) + (i - 4)),
+                    value: Math.min(value / this.full_travel, 1)
+                });
+            }
+        }
+
+        if (n == 2)
+        {
+            handler(this.active_keys);
+        }
+    }
+
+    _startPolling()
+    {
+        clearTimeout(this.identity_timeout);
+        this.identity_timeout = undefined;
+
+        if (this.interval)
+        {
+            return;
+        }
+
+        const buf = new Uint8Array(63);
+        buf.set([0xb6, 0x03, 0x01]);
+
+        this.interval = setInterval(() => this.dev.sendReport(0x04, buf));
     }
 
     stopListening()
     {
+        clearTimeout(this.identity_timeout);
+        this.identity_timeout = undefined;
+
         if (this.interval)
         {
             clearInterval(this.interval);
             this.interval = undefined;
         }
+
         this.dev.oninputreport = undefined;
     }
 }
